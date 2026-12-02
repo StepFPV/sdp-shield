@@ -1,0 +1,28 @@
+#!/bin/bash
+# Fake cato-sdp for the tests. State in $FAKE_DIR/state; scenario in $FAKE_DIR/scenario.
+d="${FAKE_DIR:?}"; st="$(cat "$d/state" 2>/dev/null || echo down)"; sc="$(cat "$d/scenario" 2>/dev/null)"
+echo "$(date +%T.%N) $*" >> "$d/calls"
+case "$1" in
+  status)
+    case "$st" in
+      busy) echo "Failed to deserialize cmd"; exit 1 ;;
+      auth) echo "state = STATE_CONNECTED_UNAUTH"; echo "authentication is now in progress" ;;
+      office) printf 'Cato Client: 5.8.1.1234\nConnected to CATO VPN via office\n------------------------------------\nAccount: example-account\nUser: user@example.com\n' ;;
+      up) printf 'Cato Client: 5.8.1.1234\npop name    = "example-pop"\ntun device  = tun0\nduration             = 00:00:05\nstate                = STATE_AUTHENTICATED\nconnected_via_office = no\n------------------------------------\nAccount: example-account\nUser: user@example.com\n' ;;
+      *) echo "Cato client is disconnected" ;;
+    esac ;;
+  start)
+    n=$(( $(cat "$d/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/starts"
+    case "$sc" in
+      fail-then-ok) if [ $n -lt 3 ]; then echo "Failed to establish a tunnel"; exit 1; fi; echo up > "$d/state" ;;
+      always-fail) echo "Failed to establish a tunnel"; exit 1 ;;
+      bad-cred) echo "Invalid credentials"; exit 1 ;;
+      slow) sleep 2; echo up > "$d/state" ;;
+      *) echo up > "$d/state" ;;
+    esac ;;
+  stop)
+    n=$(( $(cat "$d/stops" 2>/dev/null || echo 0) + 1 )); echo $n > "$d/stops"
+    if [ "$sc" = "stop-ignored-once" ] && [ $n -lt 2 ]; then exit 0; fi
+    [ "$st" = office ] || echo down > "$d/state" ;;
+  version) echo "Cato Client: 5.8.1.1234" ;;
+esac

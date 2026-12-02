@@ -14,9 +14,15 @@ the session.
 
 ## What it does
 
-- **Home**: connection state (connected, connecting, disconnected, daemon not
-  running) with a live timer, a shield button to connect or disconnect, and the
-  user, account and PoP reported by the client.
+- **Home**: connection state (connected, connected via office, connecting,
+  disconnected, daemon not running) with a live timer, a shield button to
+  connect or disconnect, and the user, account and PoP reported by the client.
+- **One click is enough**: if the tunnel cannot be established, SDP Shield
+  retries on its own after 5, 15 and 30 seconds, and it checks that a
+  disconnect really took effect. It never retries while a sign-in is pending
+  or after a credential error. A click during an operation reverses it.
+- **Office mode**: behind an office socket there is no tunnel to close, so the
+  window shows "Connected via Office" and the button is inactive.
 - **Statistics**: data sent and received, packets, local and tunnel IP, PoP and
   its address, latency, session start, DNS servers and the client version.
 - **Users**: keep a list of user/account pairs and pick the one to connect
@@ -50,7 +56,7 @@ the session.
 - `~/.config/sdp-shield/settings.json` and `users.json`: your settings and the
   user/account list (no passwords).
 - `~/.config/autostart/sdp-shield.desktop`: only when "Start at login" is on.
-- `~/.local/state/sdp-shield/`: crash log and saved feedback.
+- `~/.local/state/sdp-shield/`: crash log, action journal and saved feedback.
 
 ## Requirements
 
@@ -143,6 +149,10 @@ Log out and back in after changing groups.
 
 **Crash log.** Errors are written to `~/.local/state/sdp-shield/crash.log`.
 
+**Connect or disconnect misbehaves.** Clicks, the `cato-sdp` commands that
+were run and their outcome are written to
+`~/.local/state/sdp-shield/actions.log` (PINs and codes are never logged).
+
 **Switching user.** When you pick a different user, SDP Shield passes
 `--user` and `--account` to `cato-sdp start`; the client then asks you to sign
 in for that user.
@@ -153,7 +163,9 @@ in for that user.
 python3 -m unittest discover tests
 ```
 
-The whole application is one file, `sdp_shield.py`.
+The whole application is one file, `sdp_shield.py`. The window tests run
+against `tests/fake-cato-sdp` (selected with the `SDP_SHIELD_CMD` environment
+variable), so they never touch a real client.
 
 ## License
 

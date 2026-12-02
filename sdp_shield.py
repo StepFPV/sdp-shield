@@ -32,11 +32,11 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
                                QScrollArea, QStackedWidget, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 APP_NAME = "SDP Shield"
 APP_ID = "sdp-shield"
-CMD = "cato-sdp"
+CMD = os.environ.get("SDP_SHIELD_CMD", "cato-sdp")
 NOT_FOUND_MSG = f"'{CMD}' was not found. Is the Cato client installed?"
 
 
@@ -81,6 +81,28 @@ def run(*args, timeout=15, stdin=None):
         return False, "The command timed out."
     except Exception as exc:                                  # pragma: no cover
         return False, f"Error: {exc}"
+
+
+def log_action(msg):
+    """Action journal (clicks, commands, outcomes) in STATE_DIR/actions.log, capped at ~200 KB."""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        path = os.path.join(STATE_DIR, "actions.log")
+        if os.path.exists(path) and os.path.getsize(path) > 200_000:
+            os.replace(path, path + ".1")
+        with open(path, "a") as f:
+            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    except OSError:
+        pass
+
+
+def safe_args(args):
+    """Arguments as written to the journal: never PINs or codes."""
+    out, hide = [], False
+    for a in args:
+        out.append("***" if hide else a)
+        hide = a in ("--pin", "--reg_code")
+    return " ".join(out)
 
 
 def load_json(name, default):
@@ -181,6 +203,8 @@ def write_check_svg():
 class Status:
     connected: bool = False
     connecting: bool = False
+    office: bool = False         # behind the office socket: protected, no tunnel
+    unknown: bool = False        # the daemon was busy: state could not be read
     daemon_ok: bool = True
     kv: dict = field(default_factory=dict)
     user: str = ""
@@ -196,7 +220,20 @@ class Status:
             return "Connecting"
         if not self.daemon_ok:
             return "Daemon not running"
+        if self.office:
+            return "Connected via Office"
         return "Connected" if self.connected else "Disconnected"
+
+    @property
+    def state(self):
+        """Single state: nodaemon | office | connected | connecting | disconnected."""
+        if not self.daemon_ok:
+            return "nodaemon"
+        if self.connecting:
+            return "connecting"
+        if self.office:
+            return "office"
+        return "connected" if self.connected else "disconnected"
 
     def get(self, key):
         return self.kv.get(key, "").strip('"')
@@ -243,8 +280,12 @@ def parse_status(ok, raw):
     m = re.search(r"^\s*User:\s*(.+?)\s*$", raw, re.M)
     s.user = m.group(1) if m else ""
 
-    if "failed to deserialize cmd" in low:              # daemon busy with the handshake
+    has_tunnel = bool(s.kv.get("tun device")) or "state_authenticated" in low
+    if "failed to deserialize cmd" in low:              # daemon busy: state unreadable
+        s.unknown = True
         s.connecting = True
+    elif re.search(r"connected to cato vpn via office", low) and not has_tunnel:
+        s.office = True                                 # office mode: there is no tunnel
     elif re.search(r"connected_unauth|authentication is now in progress|state_connecting", low):
         s.connecting = True
     elif "failed to connect to cato client daemon" in low or "cannot open pipe" in low \
@@ -258,6 +299,49 @@ def parse_status(ok, raw):
         s.connected = bool(re.search(r"\bconnected\b", low)) and not re.search(
             r"\b(disconnected|not connected)\b", low)
     return s
+
+
+RETRY_DELAYS = (5, 15, 30)          # waits before the 2nd, 3rd and 4th connection attempt
+STOP_RETRY, STOP_MAX = 4, 3
+FATAL = re.compile(r"credential|password|unauthori[sz]ed|invalid (user|account)|\bpin\b|"
+                   r"\bmfa\b|certificate|not installed|was not found", re.I)
+
+
+def next_step(intent, state, running, attempts, since_last, fatal=False):
+    """Decide the next move to bring the client where the user wants it.
+
+    intent: None | "up" | "down";  state: Status.state;  running: a command is in flight;
+    attempts: commands already launched for this intent;  since_last: seconds since the
+    last command ended (None if none).  Returns start|stop|wait|done|giveup.
+    """
+    if intent is None:
+        return "done"
+    if running:
+        return "wait"
+    if intent == "up":
+        if state in ("connected", "office"):
+            return "done"
+        if state == "nodaemon":
+            return "giveup"
+        if state == "connecting":            # login/MFA may be pending: never a second start
+            return "wait"
+        if attempts == 0:
+            return "start"
+        if fatal or attempts > len(RETRY_DELAYS):
+            return "giveup"
+        if since_last is not None and since_last >= RETRY_DELAYS[attempts - 1]:
+            return "start"
+        return "wait"
+    # intent == "down"
+    if state in ("disconnected", "office", "nodaemon"):
+        return "done"
+    if attempts == 0:
+        return "stop"
+    if attempts > STOP_MAX:
+        return "giveup"
+    if since_last is not None and since_last >= STOP_RETRY:
+        return "stop"
+    return "wait"
 
 
 def local_ip_towards(addr):
@@ -358,7 +442,7 @@ class Shield(QWidget):
     def __init__(self):
         super().__init__()
         self.setFixedSize(190, 228)
-        self.state = "off"       # off | on | busy
+        self.state = "off"       # off | on | busy | office
         self.angle = 0
         self.setCursor(Qt.PointingHandCursor)
         self.spin = QTimer(self)
@@ -376,6 +460,7 @@ class Shield(QWidget):
             self.spin.start(16)
         else:
             self.spin.stop()
+        self.setCursor(Qt.ArrowCursor if state == "office" else Qt.PointingHandCursor)
         self.update()
 
     def _geo(self):
@@ -397,7 +482,7 @@ class Shield(QWidget):
 
         sh = shield_path(x0, y0, W, H)
 
-        on = self.state == "on"
+        on = self.state in ("on", "office")
         left, right = (("#1f8257", "#176845") if on else ("#3d4447", "#2d3437"))
         p.setPen(Qt.NoPen)
         p.save()
@@ -444,7 +529,8 @@ class Shield(QWidget):
 
         # power symbol
         gr = rb * 0.3
-        pen = QPen(QColor(GREEN), max(3.0, rb * 0.095), Qt.SolidLine, Qt.RoundCap)
+        glyph = "#b5b5b5" if self.state == "office" else GREEN
+        pen = QPen(QColor(glyph), max(3.0, rb * 0.095), Qt.SolidLine, Qt.RoundCap)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawArc(QRectF(cx - gr, cy - gr, 2 * gr, 2 * gr), 125 * 16, 290 * 16)
@@ -702,7 +788,8 @@ class StatsPage(QWidget):
         r.set("Session Start Time", ss.strftime("%d/%m/%Y %H:%M") if ss else "")
         la = st.get("last_read_sec") if c else ""
         r.set("Last Active", ("Just now" if la == "00:00:00" else f"{la} ago") if la else "")
-        r.set("Connected via Office", "Yes" if st.get("connected_via_office") == "yes" else "No")
+        r.set("Connected via Office",
+              "Yes" if st.office or st.get("connected_via_office") == "yes" else "No")
         r.set("Tunnel Device", st.get("tun device") if c else "")
         dns = ", ".join(x for x in (st.get("dns1"), st.get("dns2")) if x) if c else ""
         r.set("DNS Servers", dns)
@@ -1501,7 +1588,13 @@ class Window(QMainWindow):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(540, 700)
-        self.busy = False
+        self.busy = False            # a cato-sdp command is running
+        self.intent = None           # None | "up" | "down": where the user wants to be
+        self.attempts = 0            # commands launched for the current intent
+        self.last_end = None         # when the last command ended
+        self.last_out = ""
+        self.fatal = False
+        self.unknown_run = 0
         self.user_stopped = False
         self.status = Status()
         self.first_poll = True
@@ -1580,7 +1673,7 @@ class Window(QMainWindow):
         self.tray = QSystemTrayIcon(make_icon(False), self)
         menu = QMenu()
         self.act_toggle = QAction("Connect", self)
-        self.act_toggle.triggered.connect(self.toggle)
+        self.act_toggle.triggered.connect(lambda *_: self.toggle())
         act_show = QAction("Show window", self)
         act_show.triggered.connect(self.bring_up)
         act_quit = QAction("Quit", self)
@@ -1596,9 +1689,7 @@ class Window(QMainWindow):
         QTimer.singleShot(0, self.tray.show)
         QTimer.singleShot(2500, self.tray.show)
 
-        _, ver = run("version")
-        m = re.search(r"Client:\s*(\S+)", ver)
-        self.about.set_version(m.group(1) if m else ver.strip())
+        self.about.set_version("")           # the version arrives with the first status
 
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.refresh)
@@ -1630,6 +1721,26 @@ class Window(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QTimer.singleShot(0, self.refresh)       # fresh status as soon as the window appears
+        self._pace()
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        self._pace()
+
+    def _pace(self):
+        """Polling pace: 1 s during an operation, 3 s with the window open, 15 s when hidden."""
+        if self.busy or self.intent:
+            ms = 1000
+        elif self.isVisible() and not self.isMinimized():
+            ms = 3000
+        else:
+            ms = 15000
+        if self.poll.interval() != ms:
+            self.poll.setInterval(ms)
+
     def mousePressEvent(self, ev):
         if ev.button() == Qt.LeftButton and self.windowHandle():
             self.windowHandle().startSystemMove()
@@ -1660,42 +1771,68 @@ class Window(QMainWindow):
 
     def apply(self, st: Status):
         prev = self.status
+        if st.unknown:
+            # daemon busy: keep the last known state unless it lasts (then it is a handshake)
+            self.unknown_run += 1
+            if self.unknown_run < 4 and not self.first_poll:
+                self._reconcile()
+                return
+        else:
+            self.unknown_run = 0
         self.status = st
         self.seconds = 0
+        if st.state != prev.state:
+            log_action(f"state {prev.state} -> {st.state}")
         if st.user:
             self.users.learn(st.user, st.account)
 
         if st.connected and not prev.connected and not self.first_poll:
             self.notify("Connected" + (f" to {st.pop}" if st.pop else ""))
-        if prev.connected and not st.connected and not st.connecting:
+        if prev.connected and st.state == "disconnected" and self.intent is None:
             if not self.user_stopped:
                 self.notify("Disconnected")
                 if self.settings.s.get("always_on"):
                     QTimer.singleShot(3000, self.auto_reconnect)
         if self.first_poll:
             self.first_poll = False
-            if self.settings.s.get("connect_on_start") and not st.connected \
-                    and not st.connecting and st.daemon_ok:
-                self.connect_()
+            if self.settings.s.get("connect_on_start") and st.state == "disconnected":
+                self.set_intent("up", "connect on start")
+        self._reconcile()
+        self.render()
 
-        connecting = self.busy or st.connecting
+    def render(self):
+        st = self.status
+        going_up = self.intent == "up" or (self.intent is None and st.connecting)
+        going_down = self.intent == "down"
+        connecting = going_up or going_down
         h = self.home
-        if connecting:
-            text, col = ("Disconnecting" if self.busy and prev.connected else "Connecting"), TEXT
-        elif st.connected:
-            text, col = "Connected", GREEN
+        if going_down:
+            text, col = "Disconnecting", TEXT
+        elif going_up:
+            text, col = "Connecting", TEXT
+        elif st.connected or st.office:
+            text, col = st.text, GREEN
         else:
             text, col = st.text, (TEXT if st.daemon_ok else MUTED)
         h.status.setText(text)
         h.status.setStyleSheet(f"color:{col};")
-        h.timer.setText(st.duration if st.connected and not connecting else "")
-        h.conn.setVisible(st.connected and not connecting)
+        tot = len(RETRY_DELAYS) + 1
+        if going_up and self.attempts >= 1 and not self.busy and st.state == "disconnected":
+            h.timer.setText(f"Retrying shortly (attempt {min(self.attempts + 1, tot)} of {tot})")
+        elif going_up and self.attempts > 1:
+            h.timer.setText(f"Attempt {self.attempts} of {tot}")
+        else:
+            h.timer.setText(st.duration if st.connected and not connecting else "")
+        h.conn.setVisible((st.connected or st.office) and not connecting)
         sel = self.users.selected() or {}
         user = st.user or sel.get("user", "")
         account = st.account or sel.get("account", "")
         h.user.setText(user)
         h.account.setText(account)
-        h.pop.setText(f"PoP: {st.pop}" if st.connected and st.pop else "")
+        if st.office and not connecting:
+            h.pop.setText("Office network: no tunnel needed")
+        else:
+            h.pop.setText(f"PoP: {st.pop}" if st.connected and st.pop else "")
         h.pop.setVisible(bool(h.pop.text()))
         h.who.setVisible(bool(user))
         if not st.daemon_ok:
@@ -1703,16 +1840,24 @@ class Window(QMainWindow):
             h.account.setText("sudo systemctl enable --now cato-client.service")
             h.who.setVisible(True)
 
-        self.shield.set_state("busy" if connecting else ("on" if st.connected else "off"))
+        if connecting:
+            self.shield.set_state("busy")
+        elif st.office:
+            self.shield.set_state("office")
+        else:
+            self.shield.set_state("on" if st.connected else "off")
         locked = st.connected or connecting
         self.users.set_locked(locked)
         self.settings.set_locked(locked)
         self.stats.update_from(st, self.settings.s)
         if st.client_version:
             self.about.set_version(st.client_version)
-        self.tray.setIcon(make_icon(st.connected))
-        self.tray.setToolTip(f"{APP_NAME} — {st.text}")
-        self.act_toggle.setText("Disconnect" if st.connected else "Connect")
+        self.tray.setIcon(make_icon(st.connected or st.office))
+        self.tray.setToolTip(f"{APP_NAME} — {text}")
+        up_now = self.intent == "up" if self.intent else (st.connected or st.connecting)
+        self.act_toggle.setText("Disconnect" if up_now else "Connect")
+        self.act_toggle.setEnabled(not (st.office and self.intent is None))
+        self._pace()
 
     # actions
     def start_args(self):
@@ -1727,52 +1872,99 @@ class Window(QMainWindow):
                 args += ["--address", sel["address"]]
         return args
 
-    def _run(self, args):
-        if self.busy:
+    def set_intent(self, intent, why=""):
+        """Set the goal (up/down); _reconcile decides the commands."""
+        if intent == self.intent:
             return
+        log_action(f"intent {self.intent} -> {intent} ({why})")
+        self.intent = intent
+        self.attempts = 0
+        self.last_end = None
+        self.fatal = False
+        if intent == "up":
+            self.user_stopped = False
+        self._reconcile()
+        self.render()
+
+    def _reconcile(self):
+        if self.intent is None:
+            return
+        since = (dt.datetime.now() - self.last_end).total_seconds() if self.last_end else None
+        step = next_step(self.intent, self.status.state, self.busy, self.attempts, since,
+                         self.fatal)
+        if step == "wait":
+            return
+        if step == "done":
+            log_action(f"done: {self.intent} reached ({self.status.state}, "
+                       f"{self.attempts} command(s))")
+            self.intent = None
+        elif step == "giveup":
+            last = (self.last_out.splitlines() or [""])[-1][:120]
+            what = "connect" if self.intent == "up" else "disconnect"
+            log_action(f"giveup: {what} after {self.attempts} command(s): {last}")
+            self.notify(f"Could not {what}" + (f": {last}" if last else ""))
+            self.intent = None
+        elif step == "start":
+            sel = self.users.selected()
+            args = self.start_args()
+            if sel:
+                self.settings.s["last_user"] = f"{sel['user']}|{sel['account']}"
+                save_json("settings.json", {k: v for k, v in self.settings.s.items()
+                                            if k != "autostart"})
+            self._launch(args)
+        elif step == "stop":
+            self._launch(["stop"])
+
+    def _launch(self, args):
         a = getattr(self, "_a", None)
-        if a is not None and a.isRunning():
+        if self.busy or (a is not None and a.isRunning()):
             return
         self.busy = True
-        self.apply(self.status)
+        self.attempts += 1
+        log_action(f"run #{self.attempts}: cato-sdp {safe_args(args)}")
         self._a = Action(args)
         self._a.done.connect(self.finished)
         self._a.start()
 
     def connect_(self):
-        self.user_stopped = False
-        sel = self.users.selected()
-        if sel:
-            self.settings.s["last_user"] = f"{sel['user']}|{sel['account']}"
-        self._run(self.start_args())
-        if sel:
-            save_json("settings.json", {k: v for k, v in self.settings.s.items()
-                                        if k != "autostart"})
+        self.set_intent("up", "request")
 
     def disconnect(self):
         self.user_stopped = True
-        self._run(["stop"])
+        self.set_intent("down", "request")
 
     def toggle(self):
-        if self.status.connected or self.status.connecting:
+        st = self.status
+        if self.intent is None and st.office:
+            log_action("click ignored: office mode, no tunnel")
+            self.notify("Behind the office Socket: already protected, nothing to disconnect")
+            return
+        up_now = self.intent == "up" if self.intent else (st.connected or st.connecting)
+        log_action(f"click: state={st.state} intent={self.intent} busy={self.busy}")
+        if up_now:
             self.disconnect()
         else:
             self.connect_()
 
     def auto_reconnect(self):
-        if self.status.connected or self.busy or self.user_stopped:
+        if self.status.state != "disconnected" or self.intent or self.user_stopped:
             return
         now = dt.datetime.now()
         if self.last_reconnect and (now - self.last_reconnect).total_seconds() < 30:
             QTimer.singleShot(30000, self.auto_reconnect)
             return
         self.last_reconnect = now
-        self.connect_()
+        self.set_intent("up", "always-on")
 
     def finished(self, ok, out):
         self.busy = False
-        if not ok and out:
-            self.notify(out.splitlines()[-1][:120])
+        self.last_end = dt.datetime.now()
+        self.last_out = out or ""
+        last = (self.last_out.splitlines() or [""])[-1][:160]
+        log_action(f"result: {'ok' if ok else 'FAILED'} | {last}")
+        if not ok and self.intent == "up" and FATAL.search(self.last_out):
+            self.fatal = True
+        self.render()
         self.refresh()
 
     def shutdown(self):
